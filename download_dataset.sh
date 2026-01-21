@@ -5,7 +5,7 @@ mkdir -p data/dataset
 export HF_ENDPOINT=https://hf-mirror.com
 # Download dataset
 echo "📥 Downloading ViStory dataset..."
-python -c "
+python3 -c "
 from huggingface_hub import snapshot_download
 snapshot_download(
     repo_id='ViStoryBench/ViStoryBench',
