@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import re
 import time
 from typing import Any, Dict, List, Tuple
@@ -119,7 +120,42 @@ def _build_prompt(
     ]
 
 
-def _azure_chat_completion(
+def _load_env_file(path: str) -> Dict[str, str]:
+    if not path or not os.path.exists(path):
+        return {}
+    data: Dict[str, str] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            key, val = s.split("=", 1)
+            key = key.strip()
+            if not key:
+                continue
+            data[key] = val.strip().strip('"').strip("'")
+    return data
+
+
+def _build_request_url(endpoint: str, deployment: str, api_version: str, api_style: str) -> str:
+    base = endpoint.rstrip("/")
+    if api_style == "openai":
+        if base.endswith("/v1"):
+            return f"{base}/chat/completions"
+        return f"{base}/v1/chat/completions"
+    return f"{base}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
+
+
+def _infer_api_style(endpoint: str) -> str:
+    base = endpoint.lower()
+    if "openai.azure.com" in base or "/openai" in base or "azure.com" in base:
+        return "azure"
+    if base.endswith("/v1") or "/v1/" in base:
+        return "openai"
+    return "openai"
+
+
+def _chat_completion(
     endpoint: str,
     deployment: str,
     api_version: str,
@@ -132,12 +168,15 @@ def _azure_chat_completion(
     timeout: int = 60,
     retries: int = 3,
     retry_sleep: float = 2.0,
+    api_style: str = "auto",
 ) -> str:
-    url = f"{endpoint.rstrip('/')}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
-    headers = {
-        "Content-Type": "application/json",
-        "api-key": api_key,
-    }
+    if api_style == "auto":
+        api_style = _infer_api_style(endpoint)
+    url = _build_request_url(endpoint, deployment, api_version, api_style)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["api-key"] = api_key
+        headers["Authorization"] = f"Bearer {api_key}"
     payload: Dict[str, Any] = {
         "messages": messages,
         "temperature": temperature,
@@ -153,6 +192,12 @@ def _azure_chat_completion(
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
             if resp.status_code != 200:
+                if response_format and resp.status_code in (400, 404, 422):
+                    response_format = None
+                    payload.pop("response_format", None)
+                    last_err = f"HTTP {resp.status_code}: {resp.text}"
+                    time.sleep(retry_sleep)
+                    continue
                 last_err = f"HTTP {resp.status_code}: {resp.text}"
                 time.sleep(retry_sleep)
                 continue
@@ -162,6 +207,51 @@ def _azure_chat_completion(
             last_err = str(e)
             time.sleep(retry_sleep)
     raise RuntimeError(f"Azure OpenAI request failed: {last_err}")
+
+
+def _to_lc_messages(messages: List[Dict[str, Any]]):
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    lc_messages = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if role == "system":
+            lc_messages.append(SystemMessage(content=content))
+        else:
+            lc_messages.append(HumanMessage(content=content))
+    return lc_messages
+
+
+def _langchain_chat_completion(
+    endpoint: str,
+    deployment: str,
+    api_version: str,
+    api_key: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.2,
+    max_tokens: int = 512,
+    default_headers: Dict[str, Any] = None,
+    extra_body: Dict[str, Any] = None,
+) -> str:
+    try:
+        from langchain_openai import AzureChatOpenAI
+    except Exception as e:
+        raise RuntimeError("Missing langchain_openai. Install it to use --use-langchain.") from e
+
+    llm_model = AzureChatOpenAI(
+        openai_api_type="azure",
+        openai_api_version=api_version,
+        azure_endpoint=endpoint,
+        openai_api_key=api_key,
+        deployment_name=deployment,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        default_headers=default_headers or None,
+        extra_body=extra_body or None,
+    )
+    response = llm_model.invoke(_to_lc_messages(messages))
+    return getattr(response, "content", "") if response is not None else ""
 
 
 def _parse_json(text: str) -> Dict[str, Any]:
@@ -178,17 +268,64 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Convert CineShotBench sample_video.json to ViStory-style story.json")
     parser.add_argument("--input", required=True, help="Path to sample_video.json")
     parser.add_argument("--output", required=True, help="Path to output story.json")
-    parser.add_argument("--endpoint", required=True, help="Azure OpenAI endpoint, e.g. https://xxx.openai.azure.com")
-    parser.add_argument("--deployment", required=True, help="Azure OpenAI deployment name")
-    parser.add_argument("--api-version", default="2024-02-15-preview", help="Azure OpenAI API version")
-    parser.add_argument("--api-key", required=True, help="Azure OpenAI API key")
+    parser.add_argument("--endpoint", default=None, help="Azure/OpenAI endpoint")
+    parser.add_argument("--deployment", default=None, help="Azure deployment name (ignored for OpenAI style)")
+    parser.add_argument("--api-version", default=None, help="Azure OpenAI API version")
+    parser.add_argument("--api-key", default=None, help="API key")
     parser.add_argument("--model", default="gpt-5.2", help="Model name (optional for Azure)")
     parser.add_argument("--max-shots", type=int, default=0, help="Process only the first N shots (0 = all)")
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--json-mode", action="store_true", help="Send response_format json_object")
     parser.add_argument("--copy-to-en", action="store_true", help="Copy Chinese fields to en as fallback")
+    parser.add_argument("--env-file", default=".env", help="Optional .env file to load defaults")
+    parser.add_argument("--api-style", default="auto", choices=["auto", "azure", "openai"], help="Request style")
+    parser.add_argument("--use-langchain", action="store_true", help="Use langchain_openai AzureChatOpenAI")
+    parser.add_argument("--headers-json", default="", help="JSON for default headers")
+    parser.add_argument("--extra-body-json", default="", help="JSON for extra_body")
+    parser.add_argument("--logid", default=None, help="X-TT-LOGID header value")
+    parser.add_argument("--thinking", action="store_true", help="Enable thinking extra_body")
+    parser.add_argument("--thinking-budget", type=int, default=2000, help="thinking budget_tokens")
     args = parser.parse_args()
+
+    env = {}
+    env.update(_load_env_file(args.env_file))
+    env.update(os.environ)
+
+    endpoint = args.endpoint or env.get("AZURE_ENDPOINT") or env.get("OPENAI_BASE_URL") or env.get("BASE_URL")
+    deployment = args.deployment or env.get("DEPLOYMENT_NAME")
+    api_version = args.api_version or env.get("OPENAI_API_VERSION") or "2024-02-15-preview"
+    api_key = args.api_key or env.get("OPENAI_API_KEY") or env.get("API_KEY")
+
+    if not endpoint:
+        raise SystemExit("Missing endpoint. Provide --endpoint or set AZURE_ENDPOINT/OPENAI_BASE_URL.")
+    if not api_key:
+        raise SystemExit("Missing api key. Provide --api-key or set OPENAI_API_KEY/API_KEY.")
+    if args.api_style in ("azure", "auto") and not deployment:
+        # Deployment is required for Azure style; OpenAI style ignores it.
+        if _infer_api_style(endpoint) == "azure":
+            raise SystemExit("Missing deployment. Provide --deployment or set DEPLOYMENT_NAME.")
+
+    default_headers = {}
+    if args.headers_json:
+        try:
+            default_headers.update(json.loads(args.headers_json))
+        except Exception as e:
+            raise SystemExit(f"Invalid --headers-json: {e}")
+    logid = args.logid or env.get("X_TT_LOGID") or env.get("TT_LOGID")
+    if logid:
+        default_headers.setdefault("X-TT-LOGID", logid)
+
+    extra_body = {}
+    if args.extra_body_json:
+        try:
+            extra_body.update(json.loads(args.extra_body_json))
+        except Exception as e:
+            raise SystemExit(f"Invalid --extra-body-json: {e}")
+    if args.thinking:
+        extra_body.setdefault("thinking", {"include_thoughts": True, "budget_tokens": args.thinking_budget})
+    if not extra_body:
+        extra_body = None
 
     with open(args.input, "r", encoding="utf-8") as f:
         src = json.load(f)
@@ -207,17 +344,31 @@ def main() -> None:
 
         messages = _build_prompt(image_prompt, video_prompt, dialogue_text, characters)
         response_format = {"type": "json_object"} if args.json_mode else None
-        resp = _azure_chat_completion(
-            endpoint=args.endpoint,
-            deployment=args.deployment,
-            api_version=args.api_version,
-            api_key=args.api_key,
-            messages=messages,
-            model=args.model,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            response_format=response_format,
-        )
+        if args.use_langchain:
+            resp = _langchain_chat_completion(
+                endpoint=endpoint,
+                deployment=deployment or "",
+                api_version=api_version,
+                api_key=api_key,
+                messages=messages,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                default_headers=default_headers,
+                extra_body=extra_body,
+            )
+        else:
+            resp = _chat_completion(
+                endpoint=endpoint,
+                deployment=deployment or "",
+                api_version=api_version,
+                api_key=api_key,
+                messages=messages,
+                model=args.model,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                response_format=response_format,
+                api_style=args.api_style,
+            )
         data = _parse_json(resp)
 
         plot = str(data.get("plot", "") or "")
